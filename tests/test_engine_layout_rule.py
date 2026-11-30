@@ -189,7 +189,12 @@ def test_tfidf_products_still_match_the_python_path(tmp_path):
                                      np.arange(m, dtype=np.int32), m, cell_depth=depth, idf=idf,
                                      scale=1e4, n_threads=1, layout="csr"))
     np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4 * np.abs(ref).max())
-    assert int(np.sum(got == ref)) >= 0.5 * got.size
+    # The share of bit-identical entries is asked for on x86_64 alone: on an Apple Silicon Mac most entries
+    # differed in their last bits (54 of 250 identical on 2026-11-16), all within the tolerance above. See
+    # X86_64 in test_svd_pass_engine.py.
+    import platform
+    if platform.machine().lower() in ("x86_64", "amd64"):
+        assert int(np.sum(got == ref)) >= 0.5 * got.size
     ds.close()
 
 

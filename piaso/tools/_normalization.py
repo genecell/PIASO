@@ -956,6 +956,8 @@ def infog(
     _require_writable(data, "piaso.tl.infog")
     data = _resolve_data_arg(data, 'infog', source=source, adata=adata)
     is_cytome = isinstance(data, str) or _is_cytome_dataset(data)
+    if is_cytome:
+        _warn_already_infog(data, modality)
 
     if is_cytome or streaming:
         result = _infog_streaming(
@@ -984,6 +986,29 @@ def infog(
         # _infog_original already returns adata-if-copy-else-None; honor return_info
         # only when it produced a result dict (it doesn't today, so this is a no-op).
         return out
+
+
+def _warn_already_infog(data, modality):
+    """A store's matrix that is INFOG-normalized already (the gene activity of
+    ``inferGeneActivity(method='pool')`` records it): say so before it is normalized again."""
+    try:
+        if _is_cytome_dataset(data):
+            done = data.metadata.get(f"{modality}_normalization")
+        else:
+            import cytome
+            ds = cytome.open(str(data), mode="r")
+            try:
+                done = ds.metadata.get(f"{modality}_normalization")
+            finally:
+                ds.close()
+    except Exception:
+        return
+    if done == "infog":
+        warnings.warn(
+            f"piaso.tl.infog: {modality}_counts of this store is already normalized by INFOG (the gene "
+            f"activity of inferGeneActivity(method='pool')); normalizing it again changes its values. "
+            f"Score it as it is, e.g. piaso.tl.kamon(..., modality={modality!r}, score_layer=None).",
+            stacklevel=3)
 
 
 def _select_top_n(scores, n_top):
@@ -1348,6 +1373,135 @@ def _precompute_stats_streaming(
                               leaf_size, query_rows=query_rows)
 
 
+def _balanced_control_rows(groups, cap=300, min_cells=20, seed=0):
+    """Rows of a subsample that weighs the groups alike.
+
+    ``groups`` holds one value per cell; a missing value (None, NaN) puts the
+    cell in no group. The groups are taken in ``np.unique`` order, and each
+    group of at least ``min_cells`` cells draws ``min(cap, its size)`` of its
+    cells without replacement from one ``np.random.default_rng(seed)``; the
+    rows come back sorted. Returns ``(rows, n_groups, n_groups_used)``.
+
+    This is the draw of the test that motivated ``score(ctrl_groupby=...)``
+    (the P28 cerebellum, 2026-11-22), kept identical so that the option
+    reproduces it: for each group in ``np.unique`` order,
+    ``rng.choice(np.flatnonzero(groups == g), min(cap, n), replace=False)``.
+    """
+    g = np.asarray(groups)
+    if g.ndim != 1:
+        raise ValueError(f"the grouping must have one value per cell, got an array of shape {g.shape}.")
+    valid = ~np.asarray(pd.isna(g), dtype=bool)
+    base = None
+    if not valid.all():
+        base = np.flatnonzero(valid)
+        g = g[valid]
+    if g.dtype == object:                       # categories, mixed labels: compare them as text
+        g = g.astype(str)
+    names, inverse, counts = np.unique(g, return_inverse=True, return_counts=True)
+    order = np.argsort(inverse, kind="stable")  # each group's cells, in their own order
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]]) if len(counts) else np.empty(0, dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    keep = []
+    for k in range(len(names)):
+        n = int(counts[k])
+        if n >= min_cells:
+            keep.append(rng.choice(order[starts[k]:starts[k] + n], min(int(cap), n), replace=False))
+    if not keep:
+        return np.empty(0, dtype=np.int64), len(names), 0
+    rows = np.sort(np.concatenate(keep)).astype(np.int64)
+    if base is not None:
+        rows = base[rows]
+    return rows, len(names), len(keep)
+
+
+def _ctrl_groupby_rows(ctrl_groupby, n_cells, *, obs=None, ds=None, mask=None, cap=300, min_cells=20, seed=0,
+                       verbosity=0):
+    """The cells on which ``score(ctrl_groupby=...)`` takes the genes' mean and variance, or None.
+
+    Returns positions among the cells being scored (all ``n_cells`` cells, or
+    the ``mask``'s cells in their order), sorted. None means the usual
+    matching, on all cells: ``ctrl_groupby`` is None, or no group reaches
+    ``min_cells`` (said in a warning).
+
+    ``ctrl_groupby`` is an array with one value per cell of the data, or the
+    name of a column: of ``obs`` for an AnnData, of the cells table for a
+    cytome (``ds``).
+    """
+    if ctrl_groupby is None:
+        return None
+    cap, min_cells = int(cap), int(min_cells)
+    if cap < 1 or min_cells < 1:
+        raise ValueError(f"ctrl_group_cap and ctrl_group_min must be at least 1, got {cap} and {min_cells}.")
+    if isinstance(ctrl_groupby, str):
+        if ds is not None:
+            from ..utils._cytome_compat import read_cells_column
+            groups = np.asarray(read_cells_column(ds, ctrl_groupby))
+        else:
+            if obs is None or ctrl_groupby not in obs.columns:
+                raise KeyError(
+                    f"score(ctrl_groupby={ctrl_groupby!r}): no such column in adata.obs "
+                    f"(available: {list(obs.columns) if obs is not None else []}). Pass a column of the cells' "
+                    f"groups (for example a clustering), or an array with one value per cell.")
+            groups = np.asarray(obs[ctrl_groupby])
+    else:
+        groups = np.asarray(ctrl_groupby)
+    if groups.ndim != 1 or groups.shape[0] != n_cells:
+        raise ValueError(
+            f"score(ctrl_groupby=...): the grouping must have one value per cell of the data "
+            f"({n_cells}), got an array of shape {groups.shape}.")
+    if mask is not None:
+        groups = groups[np.asarray(mask, dtype=bool)]
+    rows, n_groups, n_used = _balanced_control_rows(groups, cap, min_cells, seed)
+    if n_used == 0:
+        warnings.warn(
+            f"score(ctrl_groupby=...): none of the {n_groups} group(s) has at least {min_cells} cells "
+            f"(ctrl_group_min), so the control genes are matched on all cells, as without ctrl_groupby.",
+            RuntimeWarning, stacklevel=4)
+        return None
+    if verbosity > 0:
+        print(f"  Control genes matched on {len(rows):,} cells: at most {cap} from each of {n_used} group(s) "
+              f"of at least {min_cells} cells ({n_groups} group(s) in all).")
+    return rows
+
+
+def _read_rows_for_stats(ds, modality, read_layer, rows, chunk_norm, cm_layer, n_cells):
+    """The rows ``rows`` (sorted global indices) of a store's layer as one CSR.
+
+    Read and normalised exactly as the scoring passes read and normalise the
+    layer, so that the statistics of ``score(ctrl_groupby=...)`` on a cytome
+    are those of the same rows of an AnnData's layer.
+    """
+    rows = np.asarray(rows, dtype=np.int64)
+    if cm_layer is not None:
+        # Column-major store: walk the columns once, as pass 1 does; the
+        # per-cell normaliser, if any, sees every row of a column chunk.
+        all_rows = np.arange(n_cells)
+        pieces = []
+        for cs, _ce, chunk in cm_layer.iter_columns():
+            c = chunk
+            if chunk_norm is not None:
+                c = chunk_norm(chunk.tocsr(), all_rows)
+            pieces.append((int(cs), sparse.csr_matrix(c)[rows]))
+        pieces.sort(key=lambda p: p[0])
+        return sparse.hstack([p for _, p in pieces], format="csr")
+    pieces, got = [], []
+    for c, i in ds.iter_chunks(modality=modality, layer=read_layer, cell_mask=rows,
+                               batch_size=_PASS1_BLOCK_ROWS):
+        if chunk_norm is not None:
+            c = chunk_norm(c, i)
+        pieces.append(sparse.csr_matrix(c))
+        got.append(np.asarray(i, dtype=np.int64))
+    if not pieces:
+        raise RuntimeError("score(ctrl_groupby=...): the store returned none of the subsample's rows.")
+    X = sparse.vstack(pieces, format="csr")
+    got = np.concatenate(got)
+    if not np.array_equal(got, rows):
+        order = np.argsort(got, kind="stable")
+        if not np.array_equal(got[order], rows):
+            raise RuntimeError("score(ctrl_groupby=...): the store did not return the subsample's rows.")
+        X = X[order]
+    return X
+
 
 def _warn_short_controls(report, stacklevel=3):
     """One warning per score() call for the genes with fewer control candidates than asked for."""
@@ -1649,6 +1803,10 @@ def _score_streaming_multi(
     score_chunk_size: Optional[int] = None,
     max_score_chunk_bytes: int = 256 * 1024 ** 2,
     max_score_batch_cache_bytes: int = 1024 * 1024 ** 2,
+    ctrl_groupby=None,
+    ctrl_group_cap: int = 300,
+    ctrl_group_min: int = 20,
+    ctrl_group_seed: int = 0,
 ):
     """Two-pass streaming score() for cytome datasets.
 
@@ -1760,6 +1918,22 @@ def _score_streaming_multi(
     _keep_rows = (None if cell_mask_arr is None
                   else np.flatnonzero(cell_mask_arr))
 
+    # ctrl_groupby: the cells on which the genes' mean and variance are taken
+    # for the matching of control genes (global row indices), or None for all
+    # the cells scored. Resolved here so that a wrong column fails before any
+    # pass over the store.
+    _ctrl_rows = None
+    if ctrl_groupby is not None:
+        if precomputed_knn is not None:
+            raise ValueError(
+                "score(): ctrl_groupby and precomputed_knn cannot be combined: precomputed_knn already holds "
+                "the genes' neighbours, so the grouping would be ignored. Pass one of the two.")
+        _m = None if cell_mask_arr is None else cell_mask_arr[:n_true_cells]
+        _pos = _ctrl_groupby_rows(ctrl_groupby, n_true_cells, ds=ds, mask=_m, cap=ctrl_group_cap,
+                                  min_cells=ctrl_group_min, seed=ctrl_group_seed, verbosity=verbosity)
+        if _pos is not None:
+            _ctrl_rows = _pos if _m is None else np.flatnonzero(_m)[_pos]
+
     # --- Parse + validate gene sets FIRST (fail fast with a pointed error before
     # the expensive KNN pass, so a wrong `modality` doesn't surface as an obscure
     # KDTree error). ---
@@ -1835,6 +2009,17 @@ def _score_streaming_multi(
         _cache["usable"] = False
     if precomputed_knn is not None:
         knn_idx = precomputed_knn
+    elif _ctrl_rows is not None:
+        # ctrl_groupby: the statistics come from the subsample's rows alone,
+        # read once and handed to the in-memory function, so that a cytome and
+        # an AnnData of the same layer sum the same rows in the same blocks.
+        # Pass 2 then reads the store (nothing was cached here).
+        if verbosity > 0:
+            print(f"  Pass 1: Computing per-feature stats on {len(_ctrl_rows):,} cells (ctrl_groupby)...")
+        knn_idx = _precompute_stats(
+            _read_rows_for_stats(ds, modality, _read_layer, _ctrl_rows, _chunk_norm, _cm_layer, n_cells),
+            n_nearest_neighbors * (2 if exclude_set_genes else 1), leaf_size,
+            query_rows=_gene_set_query_rows(gene_sets_indices, n_features))
     else:
         # The mask goes INTO iter_chunks so chunks holding none of these cells
         # are never fetched. Filtering after the read cost 24.31 s against
@@ -2233,6 +2418,11 @@ def score(
     max_score_chunk_bytes: int = 256 * 1024 ** 2,
     max_score_batch_cache_bytes: int = 1024 * 1024 ** 2,
     pvalue_to: str = "both",                   # cytome single-set: 'cells' | 'metadata' | 'both'
+    # Control genes matched on a subsample that weighs the cells' groups alike (off by default)
+    ctrl_groupby=None,
+    ctrl_group_cap: int = 300,
+    ctrl_group_min: int = 20,
+    ctrl_group_seed: int = 0,
     # ---- deprecated aliases (back-compat) ----
     adata=_UNSET,
 ):
@@ -2362,7 +2552,61 @@ def score(
     precomputed_knn : ndarray, optional
         Pre-computed KNN indices from ``_precompute_stats()``. If provided,
         skips the KDTree construction and KNN search. Useful when calling
-        ``score()`` multiple times on the same expression matrix.
+        ``score()`` multiple times on the same expression matrix. Cannot be
+        combined with ``ctrl_groupby``.
+
+    ctrl_groupby : str or array-like, optional
+        A grouping of the cells, for a dataset in which one cell type is most
+        of the cells. Either an array with one value per cell, or the name of
+        a column (``adata.obs`` for an AnnData, the cells table for a cytome),
+        for example a clustering; cells with a missing value belong to no
+        group. Default None: the control genes are matched as before.
+
+        A set's control genes are genes with the same mean and variance as the
+        set's genes. Over all cells, those statistics are mostly the dominant
+        cell type's, so the controls of that cell type's markers are genes
+        that are themselves high in it, and its markers hardly stand above
+        them in its own cells. With ``ctrl_groupby``, each gene's mean and
+        variance **for the matching of control genes only** are taken on a
+        subsample with at most ``ctrl_group_cap`` cells from each group of at
+        least ``ctrl_group_min`` cells, so that no cell type sets them by its
+        numbers. Nothing else changes: the layer scored and its normalization
+        over all cells, ``n_nearest_neighbors``, ``n_ctrl_set``,
+        ``random_seed`` and ``exclude_set_genes`` act as without it, every
+        cell is scored, and the result has the same shape. With ``cell_mask``
+        the subsample is drawn among the cells scored.
+
+        No labels are needed, only a grouping in which the dominant cell type
+        does not hold most of the groups; a coarse clustering serves better
+        than a fine one (a dominant cell type fills many fine clusters). The
+        subsample's rows are read into memory, at most ``ctrl_group_cap``
+        times the number of groups.
+
+        What was measured (2026-11-22, with the coarse groups of the
+        workflow's first-pass clustering). In the P28 mouse cerebellum, where
+        granule cells are 80% of the nuclei (labels of our own), the granule
+        cells' set had the highest score in 99% of the granule cells, against
+        52% with the usual matching; ``kamon``'s accuracy after smoothing rose
+        from 0.77 to 0.96, and the other cell types' fell by 0.02. In seven
+        datasets where no cell type holds more than 39% of the cells (34
+        comparisons of a dataset, a marker study and a gene matrix), accuracy
+        changed by -0.02 to +0.03 (median +0.002) and macro F1 rose in most,
+        but in three comparisons accuracy or macro F1 fell by more than 0.01,
+        in two of them through the loss of one cell type. So this is an option
+        for datasets with a dominant cell type, and it is off by default.
+
+    ctrl_group_cap : int, default 300
+        With ``ctrl_groupby``: the most cells taken from a group.
+
+    ctrl_group_min : int, default 20
+        With ``ctrl_groupby``: groups with fewer cells give none. If no group
+        reaches it, the control genes are matched on all cells, with a
+        warning.
+
+    ctrl_group_seed : int, default 0
+        With ``ctrl_groupby``: seed of the subsample
+        (``np.random.default_rng``; the groups draw in ``np.unique`` order).
+        It does not affect ``random_seed``, the seed of the control sets.
 
     verbosity : int, optional
         Level of verbosity. Default is 0.
@@ -2440,6 +2684,10 @@ def score(
     adata = _resolve_data_arg(data, 'score', adata=adata)
     if gene_list is _UNSET:
         raise TypeError("score() missing required argument: 'gene_list'")
+    if ctrl_groupby is not None and precomputed_knn is not None:
+        raise ValueError(
+            "score(): ctrl_groupby and precomputed_knn cannot be combined: precomputed_knn already holds the "
+            "genes' neighbours, so the grouping would be ignored. Pass one of the two.")
     if verbose is not None:                    # deprecated alias → verbosity (matches runGDR/infog)
         import warnings as _w
         _w.warn("piaso.tl.score: `verbose` is deprecated; use `verbosity`.", FutureWarning, stacklevel=2)
@@ -2467,7 +2715,9 @@ def score(
                 compute_on_fly=compute_on_fly, precomputed_knn=precomputed_knn, verbosity=verbosity,
                 modality=modality, batch_size=batch_size, cell_mask=cell_mask,
                 score_chunk_size=score_chunk_size, max_score_chunk_bytes=max_score_chunk_bytes,
-                max_score_batch_cache_bytes=max_score_batch_cache_bytes, pvalue_to=pvalue_to)
+                max_score_batch_cache_bytes=max_score_batch_cache_bytes, pvalue_to=pvalue_to,
+                ctrl_groupby=ctrl_groupby, ctrl_group_cap=ctrl_group_cap, ctrl_group_min=ctrl_group_min,
+                ctrl_group_seed=ctrl_group_seed)
     # --- Cytome streaming dispatch ---
     if _is_cytome_dataset(adata):
         if layer is None:      # a cytome has no `.X`; None means the raw matrix = {modality}_counts
@@ -2493,6 +2743,8 @@ def score(
                 score_chunk_size=score_chunk_size,
                 max_score_chunk_bytes=max_score_chunk_bytes,
                 max_score_batch_cache_bytes=max_score_batch_cache_bytes,
+                ctrl_groupby=ctrl_groupby, ctrl_group_cap=ctrl_group_cap,
+                ctrl_group_min=ctrl_group_min, ctrl_group_seed=ctrl_group_seed,
             )
         else:
             # Single gene set via cytome: wrap in dict, call multi, unwrap
@@ -2513,6 +2765,8 @@ def score(
                 score_chunk_size=score_chunk_size,
                 max_score_chunk_bytes=max_score_chunk_bytes,
                 max_score_batch_cache_bytes=max_score_batch_cache_bytes,
+                ctrl_groupby=ctrl_groupby, ctrl_group_cap=ctrl_group_cap,
+                ctrl_group_min=ctrl_group_min, ctrl_group_seed=ctrl_group_seed,
             )
             score_val = sm[:, 0]
             pval = pm[:, 0] if pm is not None else None
@@ -2556,10 +2810,17 @@ def score(
     if precomputed_knn is not None:
         knn_idx = precomputed_knn
     else:
+        # ctrl_groupby: the genes' mean and variance, for the matching of the
+        # control genes only, on a subsample that weighs the groups alike
+        # (None: on all the cells scored, as before).
+        _ctrl_rows = _ctrl_groupby_rows(ctrl_groupby, adata.n_obs, obs=adata.obs, mask=_mask,
+                                        cap=ctrl_group_cap, min_cells=ctrl_group_min, seed=ctrl_group_seed,
+                                        verbosity=verbosity)
         # Resolved before the tree is queried, so only the rows control sampling
         # will read get computed — same shortcut the cytome path takes.
         knn_idx = _precompute_stats(
-            cellxgene, n_nearest_neighbors * (2 if exclude_set_genes else 1), leaf_size,
+            cellxgene if _ctrl_rows is None else cellxgene[_ctrl_rows],
+            n_nearest_neighbors * (2 if exclude_set_genes else 1), leaf_size,
             query_rows=_gene_set_query_rows(
                 _gene_list_feature_indices(gene_list, var_names_to_idx), n_genes),
         )

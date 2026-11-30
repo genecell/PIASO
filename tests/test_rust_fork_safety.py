@@ -6,6 +6,15 @@ child that uses it waits for them for ever. That is Python's
 did before it. Every parallel function now builds a pool of its own
 (``src/threads.rs``).
 
+On macOS the same test found a second way to fail (2026-11-16): the forked
+child was killed by SIGTRAP inside ``leiden_csr``. The calling thread had
+waited for its worker through Rust's thread parker, which on macOS is a
+dispatch semaphore whose Mach port a forked child does not inherit. The
+calling thread now waits on a condition variable and joins its worker itself
+(the third rule of ``src/threads.rs``). The file therefore runs wherever
+``os.fork`` exists, with the ``fork`` start method named, which is not the
+default on macOS.
+
 The list of functions is read from the extension itself. A function added
 later without an entry here fails ``test_every_function_has_an_entry``, the
 first time the suite runs, instead of hanging a user's pipeline.
@@ -13,7 +22,7 @@ first time the suite runs, instead of hanging a user's pipeline.
 from __future__ import annotations
 
 import multiprocessing as mp
-import sys
+import os
 import threading
 import time
 
@@ -23,7 +32,7 @@ import scipy.sparse as sp
 
 _piaso = pytest.importorskip("piaso._piaso")
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="fork is the Linux default")
+pytestmark = pytest.mark.skipif(not hasattr(os, "fork"), reason="this platform has no fork")
 
 
 def _graph(n=40_000, k=8, seed=0):
@@ -124,6 +133,16 @@ def _umap_layout():
     return float(np.asarray(out, dtype=np.float64).sum())
 
 
+def _knn_det():
+    rng = np.random.default_rng(14)
+    x = np.ascontiguousarray(rng.standard_normal((1200, 24)), dtype=np.float32)
+    idx, dst = _piaso.knn_deterministic(
+        x, n_neighbors=10, metric="euclidean", seed=42, n_threads=4,
+        exact=False, n_clusters=16, nprobe=8, refine_rounds=2, exact_threshold=100,
+    )
+    return int(np.asarray(idx).sum()), float(np.asarray(dst, dtype=np.float64).sum())
+
+
 def _svd_store(tmp):
     import anndata as ad
     import cytome
@@ -185,11 +204,14 @@ CALLS = {
     "umap_graph_matmat": lambda p, X: _umap_matmat(),
     "umap_layout_csr": lambda p, X: _umap_layout(),
     "umap_chebyshev_filter": lambda p, X: _umap_filter(),
-    # Built only with --features internal. Each builds its pool per call
-    # through threads::count and needs a fragment store.
-    "call_peaks_pyo3": "needs a fragment store; pool per call (threads::count)",
-    "quantify_peaks_pyo3": "needs a fragment store; pool per call (threads::count)",
-    "index_fragments_pyo3": "single-threaded; needs a fragment store",
+    "knn_deterministic": lambda p, X: _knn_det(),
+    # Built only with --features internal; each needs a fragment store. They run through
+    # threads::run_released as the Leiden and the scanner do, and are forked in a file of
+    # their own, with the fragment chain's tests.
+    "call_peaks_pyo3": "needs a fragment store; forked with the fragment chain's tests",
+    "quantify_peaks_pyo3": "needs a fragment store; forked with the fragment chain's tests",
+    "quantify_tiles_pyo3": "needs a fragment store; forked with the fragment chain's tests",
+    "index_fragments_pyo3": "needs a fragment store; forked with the fragment chain's tests",
 }
 
 
@@ -218,12 +240,9 @@ def store(tmp_path_factory):
     return _svd_store(tmp_path_factory.mktemp("fork"))
 
 
-@pytest.mark.parametrize("name", [n for n, c in CALLS.items() if callable(c)])
-def test_works_in_a_forked_child(name, store):
-    if not hasattr(_piaso, name):
-        pytest.skip(f"{name} is not in this build")
-    path, X = store
-    fn = CALLS[name]
+def forked_child_agrees(name, fn, path, X):
+    """Run ``fn`` here, then in a child forked from this process, and compare: the child must
+    finish, exit cleanly and return what the parent returned."""
     parent = fn(path, X)                      # the parent's pools, if any, now exist
     ctx = mp.get_context("fork")
     q = ctx.Queue()
@@ -234,9 +253,20 @@ def test_works_in_a_forked_child(name, store):
         child.kill()
         child.join()
         pytest.fail(f"{name} hung in a forked child")
+    if child.exitcode != 0:
+        # a negative exit code is the signal that ended the child (-5: SIGTRAP, the macOS failure)
+        pytest.fail(f"{name}: the forked child ended with exit code {child.exitcode} and no result")
     status, value = q.get(timeout=5)
     assert status == "ok", value
     assert value == parent
+
+
+@pytest.mark.parametrize("name", [n for n, c in CALLS.items() if callable(c)])
+def test_works_in_a_forked_child(name, store):
+    if not hasattr(_piaso, name):
+        pytest.skip(f"{name} is not in this build")
+    path, X = store
+    forked_child_agrees(name, CALLS[name], path, X)
 
 
 def test_the_scan_releases_python_and_stops_on_request():

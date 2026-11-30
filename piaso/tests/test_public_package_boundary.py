@@ -26,7 +26,7 @@ PKG = pathlib.Path(__file__).resolve().parent.parent
 #: Excluded from the public distribution. Every package-level import of these
 #: must sit in a try/except that installs a forwarder (piaso._internal_shim).
 HELD = [
-    "_picco", "_inferGeneActivity", "_runMACS2", "_runATACLazy",
+    "_picco", "_inferGeneActivity", "_geneActivityPool", "_runMACS2", "_runATACLazy",
     "_generateBigWigByCellType", "_cospecificity", "_specificity_hotspot",
     "_selectPeaks", "_quantifyPeakActivity", "_processPeakFile",
     "_processFragment", "_importFragments", "_interval_overlap",

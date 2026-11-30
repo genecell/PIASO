@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "piaso-tools"
-version = "1.2.8"
+version = "1.2.9"
 description = "Precise Integrative Analysis of Single-cell Omics."
 requires-python = ">=3.10"
 license = {text = "BSD-3-Clause"}
@@ -147,6 +147,10 @@ testpaths = ["tests", "piaso/tests"]
 # An unregistered marker is an error, not a silently unselectable test. The markers are
 # described in tests/conftest.py, which also registers them for a copy of tests/ run alone.
 addopts = "--strict-markers"
+# pytest keeps the temporary folders of its last three runs, and this suite's stores come to
+# about 13 GB a run: a laptop held close to 40 GB of them (the Mac session's report,
+# 2026-11-18). Only the folders of failed tests are kept (pytest 7.3 or later).
+tmp_path_retention_policy = "failed"
 markers = [
     "data(*paths): needs these files from the data roots (PIASO_TEST_DATA, PIASO_TEST_RESULTS); skipped without them, failed with PIASO_REQUIRE_DATA=1",
     "requires_e18: needs the E18 store built by the workflow (data(E18_CYTOME))",

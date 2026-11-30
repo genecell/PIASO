@@ -542,6 +542,10 @@ def _resolve_mask_cytome(
     ):
         return _coerce_bool(mask, n_cells), "array"
 
+    # Flush any pending lazy entity-table writes before querying SQLite.
+    if hasattr(ds, "cells") and hasattr(ds.cells, "_settle"):
+        ds.cells._settle()
+
     # Determine cell column names (no full materialisation).
     valid_cols = {r[1] for r in ds._conn.execute(
         "PRAGMA table_info(cells)"
@@ -575,39 +579,35 @@ def _resolve_mask_cytome(
 
 
 def _sql_select_mask(ds, where_sql: str, params: list, n_cells: int) -> np.ndarray:
-    """Run ``SELECT cell_idx FROM cells WHERE {where_sql}`` and build a bool mask.
-
-    RAM is O(n_matched), not O(n_cells × n_cols).
+    """Run a single-pass positional ``SELECT CASE WHEN ({where_sql}) THEN 1 ELSE 0 END``
+    over ``cells ORDER BY rowid`` and build a bool mask.
     """
-    idx = np.fromiter(
+    return np.fromiter(
         (r[0] for r in ds._conn.execute(
-            f"SELECT cell_idx FROM cells WHERE {where_sql}", params
+            f"SELECT CASE WHEN ({where_sql}) THEN 1 ELSE 0 END FROM cells ORDER BY rowid",
+            params,
         )),
-        dtype=np.int64,
+        dtype=bool,
+        count=n_cells,
     )
-    m = np.zeros(n_cells, dtype=bool)
-    if idx.size:
-        m[idx] = True
-    return m
 
 
 def _stream_cells_chunks(ds, chunk_size: int):
-    """Yield ``(cell_idx_array, df_chunk)`` slices of the cells table."""
+    """Yield ``(positional_idx_array, df_chunk)`` slices of the cells table."""
+    if hasattr(ds, "cells") and hasattr(ds.cells, "_settle"):
+        ds.cells._settle()
     cols = [r[1] for r in ds._conn.execute(
         "PRAGMA table_info(cells)"
     ).fetchall()]
     col_sql = ", ".join(f"[{c}]" for c in cols)
+    cur = ds._conn.execute(f"SELECT {col_sql} FROM cells ORDER BY rowid")
     offset = 0
     while True:
-        rows = ds._conn.execute(
-            f"SELECT {col_sql} FROM cells "
-            f"ORDER BY cell_idx LIMIT ? OFFSET ?",
-            (chunk_size, offset),
-        ).fetchall()
+        rows = cur.fetchmany(chunk_size)
         if not rows:
             return
         df = pd.DataFrame(rows, columns=cols)
-        chunk_idx = df["cell_idx"].values.astype(np.int64)
+        chunk_idx = np.arange(offset, offset + len(rows), dtype=np.int64)
         yield chunk_idx, df
         offset += len(rows)
 

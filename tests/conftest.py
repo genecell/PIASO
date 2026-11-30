@@ -402,3 +402,62 @@ def make_column_major(ds, X, matrix_name, chunk_cols=None):
         "UPDATE matrix_meta SET n_chunks=0, has_csc=1, csc_chunk_size=?, csc_n_chunks=? "
         "WHERE matrix_name=?", (width, n_chunks, matrix_name))
     ds._conn.commit()
+
+
+# ---------------------------------------------------------------------
+# Which process holds a lock on a file
+# ---------------------------------------------------------------------
+# fcntl's F_GETLK takes C's ``struct flock``, which Python does not describe and whose fields
+# stand in another order on each system (off_t is 64 bits on both):
+#   Linux:  short l_type; short l_whence; off_t l_start; off_t l_len; pid_t l_pid
+#   macOS:  off_t l_start; off_t l_len; pid_t l_pid; short l_type; short l_whence
+# Until 2026-11-16 three test files packed Linux's layout themselves, and on a Mac the call
+# failed. tests/test_lock_holder_probe.py checks the layout of the system it runs on.
+_FLOCK_LAYOUTS = {
+    "linux": ("hhqqi", ("type", "whence", "start", "len", "pid")),
+    "darwin": ("qqihh", ("start", "len", "pid", "type", "whence")),
+}
+
+_LOCK_PROBE = r'''
+import fcntl, os, struct, sys
+path, fmt, order = sys.argv[1], sys.argv[2], sys.argv[3].split(",")
+ask = {"type": fcntl.F_WRLCK, "whence": os.SEEK_SET, "start": int(sys.argv[4]), "len": int(sys.argv[5]), "pid": 0}
+fd = os.open(path, os.O_RDWR)
+try:
+    answer = fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack(fmt, *(ask[k] for k in order)))
+finally:
+    os.close(fd)
+got = dict(zip(order, struct.unpack(fmt, answer)))
+print(0 if got["type"] == fcntl.F_UNLCK else got["pid"])
+'''
+
+
+def flock_layout(platform=None):
+    """``(struct format, field order)`` of C's ``struct flock`` on ``platform`` (default: this
+    system), or None where it is not known."""
+    import sys
+    platform = sys.platform if platform is None else platform
+    return next((v for k, v in _FLOCK_LAYOUTS.items() if platform.startswith(k)), None)
+
+
+def lock_holder(path, start=0x40000002, length=510) -> int:
+    """The process whose lock stands in the way of a write lock on ``length`` bytes of ``path``
+    from byte ``start``, or 0 when no process's does. The default range is the one a SQLite
+    connection locks while it reads a database (in WAL mode: for as long as it has it open), so
+    ``lock_holder(store)`` names the process that has the store open.
+
+    A new process asks, because the kernel never reports the asking process's own locks; the
+    answer may therefore be the test's own process. Skips where the layout of ``struct flock``
+    is not known."""
+    import subprocess
+    import sys
+    layout = flock_layout()
+    if layout is None:
+        pytest.skip(f"the layout of struct flock is not known for {sys.platform}")
+    fmt, order = layout
+    r = subprocess.run([sys.executable, "-c", _LOCK_PROBE, str(path), fmt, ",".join(order),
+                        str(start), str(length)], capture_output=True, text=True)
+    if r.returncode != 0:
+        why = (r.stderr.strip().splitlines() or ["no message"])[-1]
+        raise AssertionError(f"F_GETLK with struct flock as {fmt!r} failed on {sys.platform}: {why}")
+    return int(r.stdout)

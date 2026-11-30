@@ -7,10 +7,13 @@ name: Build and publish wheels to PyPI
 # abi3 here), so we run a cp310/cp311/cp312 matrix.
 #
 # What is published: the manylinux x86_64 wheels for CPython 3.10 to 3.12 and
-# the sdist, each wheel installed and tested first (test-wheels). The jobs in
-# untested-platforms build macOS, Windows and Linux aarch64 wheels as artifacts
-# only: they have not yet been exercised on those platforms, so they are never
-# uploaded (the publish job downloads the wheels-py* and sdist artifacts alone).
+# the sdist, each wheel installed and tested first (test-wheels), by the publish
+# job. After it, publish-macos adds the macOS wheels (Apple Silicon and Intel)
+# that passed the same tests on their own platform (macos-wheels); a macOS wheel
+# whose tests failed is not uploaded, and nothing in the macOS jobs can delay or
+# fail the Linux release. The jobs in untested-platforms build Windows, Linux
+# aarch64 and CPython 3.13 wheels as artifacts only: they have not yet been
+# exercised there, so they are never uploaded.
 
 on:
   release:
@@ -134,8 +137,100 @@ jobs:
           name: sdist
           path: dist/*.tar.gz
 
+  # macOS wheels, built and tested on the platform itself. GitHub retired its macOS 13 image in
+  # December 2025 and its macOS 14 image in November 2026; a job that names either waits for a
+  # runner that never comes. macos-15 is Apple Silicon, and macos-15-intel is the last Intel image
+  # (until August 2027).
+  #
+  # Each wheel is built, checked for the gated kernels, installed into the job's clean Python and
+  # put through the fast tests that the Linux wheels get. It is uploaded as an artifact by the LAST
+  # step, so an artifact exists only for a wheel that passed everything before it, and publish-macos
+  # uploads exactly those. continue-on-error: a macOS failure must not turn a release red, and the
+  # publish job does not wait for these jobs at all.
+  #
+  # MACOSX_DEPLOYMENT_TARGET is set for the whole job: rustc, the C code that crates compile
+  # (zstd, SQLite) and maturin's wheel tag then name the same oldest macOS. Unset, the C objects
+  # are built for the runner's macOS while the tag promises an older one.
+  macos-wheels:
+    name: macOS wheel (${{ matrix.arch }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # include entries only, each a job of its own (see untested-platforms)
+      matrix:
+        include:
+          - {os: macos-15, arch: arm64, target: "11.0", python-version: "3.10"}
+          - {os: macos-15, arch: arm64, target: "11.0", python-version: "3.11"}
+          - {os: macos-15, arch: arm64, target: "11.0", python-version: "3.12"}
+          - {os: macos-15-intel, arch: x86_64, target: "10.13", python-version: "3.10"}
+          - {os: macos-15-intel, arch: x86_64, target: "10.13", python-version: "3.11"}
+          - {os: macos-15-intel, arch: x86_64, target: "10.13", python-version: "3.12"}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --locked --interpreter python --out dist
+      - name: Wheel must not contain gated kernels or the ATAC binary
+        run: |
+          python - <<'EOF'
+          import glob, zipfile, sys
+          BAD_SYMBOLS = (b"call_peaks_pyo3", b"quantify_peaks_pyo3")
+          BAD_FILES = ("piaso-atac", "cytome-import-fragments")
+          wheels = glob.glob("dist/*.whl")
+          if len(wheels) != 1:
+              sys.exit(f"::error::expected one wheel, found {wheels}")
+          for whl in wheels:
+              z = zipfile.ZipFile(whl)
+              for name in z.namelist():
+                  if any(b in name for b in BAD_FILES):
+                      sys.exit(f"::error::{whl} contains {name}")
+                  if name.endswith((".so", ".dylib")):
+                      blob = z.read(name)
+                      hit = [s.decode() for s in BAD_SYMBOLS if s in blob]
+                      if hit:
+                          sys.exit(f"::error::{whl}:{name} exports {hit}")
+              print(f"{whl}: clean")
+          EOF
+      - name: The wheel is for this platform and this Python
+        run: |
+          ls dist
+          ls dist/piaso_tools-*-cp$(echo "${{ matrix.python-version }}" | tr -d .)-*-macosx_*_${{ matrix.arch }}.whl
+      - name: Install the wheel
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install dist/*.whl pytest
+          python -m pip list 2>/dev/null | grep -iE "^(numpy|pandas|scipy|anndata|cytome|cosg|scikit-learn|matplotlib) "
+      - name: The extension imports from the installed package
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -c "import piaso, piaso._piaso; print(piaso.__version__, piaso.__file__); assert 'site-packages' in piaso.__file__"
+      - name: Fast tests against the installed package
+        env:
+          PIASO_TEST_INSTALLED: "1"
+          MPLBACKEND: Agg
+          NUMBA_THREADING_LAYER: workqueue
+        run: |
+          pytest tests -m "not slow and not data and not network and not snakemake" -q -p no:cacheprovider
+          pytest --pyargs piaso.tests -q -p no:cacheprovider
+      # Last on purpose: only a wheel that passed every step above becomes an artifact.
+      - name: Upload the tested wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-wheels-${{ matrix.arch }}-py${{ matrix.python-version }}
+          path: dist/*.whl
+
   # NOT YET EXERCISED. Wheels for other platforms (and CPython 3.13), built and checked like the Linux ones and
-  # smoke-tested (the extension imports, one score runs), but never published: nobody has
+  # smoke-tested (the extension imports, one score runs; the deterministic neighbour search, the default of
+  # neighbors() since 1.2.9, gives a fixed input's neighbours), but never published: nobody has
   # run PIASO on them yet. Run with workflow_dispatch and download the artifacts to try them;
   # publish them only after the suite has passed there. The Rust code builds on each (its
   # two Linux-only calls are behind cfg), which is all that has been checked.
@@ -150,8 +245,6 @@ jobs:
       # the os the previous one added)
       matrix:
         include:
-          - {os: macos-13, interpreter: python, python-version: "3.12"}            # Intel
-          - {os: macos-14, interpreter: python, python-version: "3.12"}            # Apple Silicon
           - {os: windows-latest, interpreter: python, python-version: "3.12"}
           - {os: ubuntu-24.04-arm, interpreter: python3.12, python-version: "3.12"}  # aarch64
           - {os: ubuntu-latest, interpreter: python3.13, python-version: "3.13"}     # CPython 3.13
@@ -182,8 +275,15 @@ jobs:
       - name: Smoke test
         shell: bash
         working-directory: ${{ runner.temp }}
+        # The wheel is found by Python, not by the shell: on Windows GITHUB_WORKSPACE holds
+        # backslashes, which bash reads as escapes when it expands the pattern, so `ls` found nothing.
         run: |
-          python -m pip install "$(ls $GITHUB_WORKSPACE/dist/*.whl)"
+          python - <<'EOF'
+          import glob, os, subprocess, sys
+          wheels = glob.glob(os.path.join(os.environ["GITHUB_WORKSPACE"], "dist", "*.whl"))
+          assert len(wheels) == 1, wheels
+          subprocess.check_call([sys.executable, "-m", "pip", "install", wheels[0]])
+          EOF
           python - <<'EOF'
           import numpy as np, scipy.sparse as sp, anndata as ad, piaso, piaso._piaso
           print(piaso.__version__, piaso.__file__)
@@ -192,6 +292,21 @@ jobs:
                          n_ctrl_set=10, n_nearest_neighbors=5)
           print("score ok", float(a.obs["s"].mean()))
           EOF
+      # The deterministic neighbour search (the default of neighbors() since 1.2.9) on this platform: a fixed
+      # input's neighbours must equal the sums computed on x86-64 with the AVX2+FMA kernels and with the portable
+      # kernels (what ARM64 runs), and 'auto' must take that search. The macOS and Linux x86-64 jobs run the same
+      # file within their fast tests. Before the upload: a wheel whose search differs gives no artifact.
+      - name: The deterministic neighbour search on this platform
+        shell: bash
+        env:
+          PIASO_TEST_INSTALLED: "1"
+          MPLBACKEND: Agg
+          NUMBA_THREADING_LAYER: workqueue
+        run: |
+          python -m pip install pytest
+          # the pytest command, not python -m pytest: that puts the checkout first on sys.path, and
+          # tests/conftest.py then stops (PIASO_TEST_INSTALLED=1 wants the installed wheel)
+          pytest tests/test_release_129_auto_backend.py -q -p no:cacheprovider
       - uses: actions/upload-artifact@v4
         with:
           name: untested-wheels-${{ matrix.os }}-py${{ matrix.python-version }}
@@ -252,4 +367,60 @@ jobs:
           # Re-running a release whose version is already on PyPI becomes a
           # no-op rather than a red build. A forgotten version bump is still
           # caught by the tag-vs-version guard above.
+          skip-existing: true
+
+  # The macOS wheels that passed their tests, after the Linux wheels and the sdist are on PyPI.
+  # A job of its own, so that nothing here can delay or fail the publish job: it waits for the
+  # macOS jobs, takes the artifacts they left (none for a wheel whose tests failed) and adds
+  # them to the release. PyPI accepts further files for a version that exists. The same trusted
+  # publisher serves both jobs: it is bound to this workflow file, not to a job.
+  publish-macos:
+    name: Publish the tested macOS wheels to PyPI
+    needs: [publish, macos-wheels]
+    if: ${{ !cancelled() && github.event_name == 'release' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download the tested macOS wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: macos-wheels-*
+          path: dist
+          merge-multiple: true
+
+      - name: Which wheels passed
+        id: found
+        run: |
+          mkdir -p dist
+          n=$(find dist -name '*.whl' | wc -l | tr -d ' ')
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+          find dist -name '*.whl' | sort
+          if [ "$n" -lt 6 ]; then
+            echo "::warning::$n of 6 macOS wheels passed their tests and are published; the macOS wheel jobs of this run show why the others did not."
+          fi
+
+      - name: Tag must match the wheels' version
+        if: steps.found.outputs.count != '0'
+        run: |
+          TAG=${GITHUB_REF_NAME#v}
+          for w in dist/*.whl; do
+            v=$(basename "$w" | sed -E 's/^piaso_tools-([^-]+)-.*/\1/')
+            if [ "$v" != "$TAG" ]; then
+              echo "::error::$w is version '$v' and the release tag is '$GITHUB_REF_NAME'."
+              exit 1
+            fi
+          done
+
+      - name: Check metadata renders on PyPI
+        if: steps.found.outputs.count != '0'
+        run: |
+          pip install twine
+          twine check dist/*
+
+      - name: Publish to PyPI
+        if: steps.found.outputs.count != '0'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
           skip-existing: true

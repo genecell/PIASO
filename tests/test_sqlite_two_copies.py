@@ -19,11 +19,11 @@ and Rust receives bytes (``svd_pass`` with a chunk source).
 """
 import os
 import sqlite3
-import subprocess
 import sys
-import textwrap
 
 import pytest
+
+from conftest import lock_holder
 
 try:
     from piaso import _piaso
@@ -74,18 +74,9 @@ def test_a_locking_open_by_the_bundled_sqlite_truncates_the_index(tmp_path, snap
     assert (after < before) is truncated, (before, after)
 
 
-PROBE = textwrap.dedent(r'''
-    import fcntl, os, struct, sys
-    fd = os.open(sys.argv[1], os.O_RDWR)
-    r = fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack("hhqqi", fcntl.F_WRLCK, 0, 0x40000002, 510, 0))
-    os.close(fd)
-    print("free" if struct.unpack("hhqqi", r)[0] == fcntl.F_UNLCK else "held")
-''')
-
-
 def _lock_on_store(path):
-    return subprocess.run([sys.executable, "-c", PROBE, str(path)], capture_output=True,
-                          text=True, check=True).stdout.strip()
+    """Whether a process has the store open: asked by a new process (conftest.lock_holder)."""
+    return "held" if lock_holder(path) else "free"
 
 
 def _op(name, path):

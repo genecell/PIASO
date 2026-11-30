@@ -56,7 +56,7 @@ def test_neighbors_replaces_a_graph_with_unfilled_slots_by_the_exact_one(monkeyp
             self.neighbor_graph = (i, d.astype(np.float32))
 
     monkeypatch.setattr(pynndescent, "NNDescent", Partial)
-    res = piaso.tl.neighbors(X, n_neighbors=k, random_state=0)
+    res = piaso.tl.neighbors(X, n_neighbors=k, random_state=0, backend="pynndescent")
     exact_d, exact_i = NearestNeighbors(n_neighbors=k, algorithm="brute").fit(X).kneighbors(X)
     assert (np.asarray(res["knn_indices"]) >= 0).all()
     assert np.array_equal(np.sort(res["knn_indices"], axis=1), np.sort(exact_i, axis=1))
@@ -69,7 +69,7 @@ def test_neighbors_without_unfilled_slots_is_unchanged():
 
     rng = np.random.default_rng(2)
     X = rng.normal(size=(400, 6)).astype(np.float32)
-    res = piaso.tl.neighbors(X, n_neighbors=15, random_state=3)
+    res = piaso.tl.neighbors(X, n_neighbors=15, random_state=3, backend="pynndescent")
     ref_i, ref_d = NNDescent(X, n_neighbors=15, metric="euclidean", random_state=3).neighbor_graph
     assert (ref_i >= 0).all()
     assert np.array_equal(res["knn_indices"], ref_i)

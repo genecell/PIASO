@@ -83,6 +83,17 @@ GENOME_FILES = {
         "chrom_sizes": "mCalJac1.chrom.sizes",
         "tss_bed": "mCalJac1_transcript_tss.bed",
     },
+    # Human GRCh37 (hg19), for datasets deposited on the older assembly. Built
+    # with `piaso.data.makeGenomeFiles` from GENCODE v44 mapped to GRCh37
+    # (gencode.v44lift37.basic, the gene set of the hg38 files) and the 24
+    # chromosomes of `piaso.data.chrom_sizes('hg19')`. No cCRE file: SCREEN v4
+    # is on GRCh38.
+    "hg19": {
+        "gene_boundary": "hg19_genes.bed",
+        "promoter": "hg19_promoterSet.bed",
+        "chrom_sizes": "hg19.chrom.sizes",
+        "tss_bed": "hg19_transcript_tss.bed",
+    },
 }
 
 #: What each genome's assembly actually contains, for checks that would
@@ -100,6 +111,8 @@ GENOME_FEATURES = {
                  "note": "The assembly has NO mitochondrial contig, so any "
                          "mitochondrial-fraction QC returns zero for every "
                          "cell. That is the assembly, not the cells."},
+    "hg19": {"has_chrM": True, "species": "Homo sapiens", "assembly": "GRCh37",
+             "note": "The genome files hold chr1 to chr22, chrX and chrY."},
 }
 
 # Nested GTF source table: {genome → source → release → spec}.

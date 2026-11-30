@@ -24,6 +24,24 @@ def _blas_threads():
     return [i["num_threads"] for i in info]
 
 
+def _a_limit_set_in_a_worker_thread_applies():
+    """Whether this BLAS takes a thread limit set from a worker thread. PyPI's numpy and
+    scipy (OpenBLAS, pthreads; numpy 2.5.5, scipy 1.18.1, 2026-11-30) do not: a limit set
+    inside a worker leaves the count as it was (a product in that worker kept 4 threads
+    busy), while a limit set in the main thread applies in every thread."""
+    seen = []
+
+    def probe():
+        with threadpoolctl.threadpool_limits(limits=1, user_api="blas"):
+            seen.append(max(_blas_threads()))
+
+    with threadpoolctl.threadpool_limits(limits=2, user_api="blas"):
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join()
+    return seen == [1]
+
+
 def _matrix():
     rng = np.random.default_rng(1)
     n, m = 4000, 2000
@@ -66,6 +84,9 @@ def test_the_limit_is_restored_after_concurrent_users():
     before = _blas_threads()
     if not before:
         pytest.skip("no BLAS library visible to threadpoolctl")
+    if not _a_limit_set_in_a_worker_thread_applies():
+        pytest.skip("this BLAS ignores a thread limit set inside a worker thread (PyPI's OpenBLAS), "
+                    "so one_blas_thread() called in a worker cannot set it")
     with threadpoolctl.threadpool_limits(limits=3, user_api="blas"):
         outer = _blas_threads()
         seen, errors = [], []

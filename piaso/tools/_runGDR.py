@@ -3,6 +3,7 @@ from typing import Optional
 from ._runSVD import infog_svd
 from ._normalization import score
 from ._neighbors import neighbors as _piaso_neighbors
+from ._neighbors import _check_neighbors_kwargs
 from ._leiden import leiden as _piaso_leiden
 
 ### Run GDR
@@ -103,6 +104,7 @@ def runGDR(
     max_score_batch_cache_bytes: int = 512 * 1024 ** 2,
     stage1_workers: int = None,
     stage3_workers: int = None,
+    neighbors_kwargs: Optional[dict] = None,
     # ---- deprecated aliases (back-compat; see _compat / docstring) ----
     adata=_UNSET,
 ):
@@ -239,6 +241,23 @@ def runGDR(
     stage3_workers : int, optional
         Cytome only: workers for the scoring stage; ``None`` uses
         ``max_workers``.
+    neighbors_kwargs : dict, optional
+        Keywords for the neighbour searches of the de novo clustering
+        (``groupby=None``: one search, or one per batch with ``batch_key``;
+        see :func:`piaso.tl.neighbors`), added after the ones runGDR sets, so
+        that a key given here wins. Since 1.2.9 the search's default is the
+        deterministic search; to cluster with the search of 1.2.8 and earlier,
+        and so make their embedding again, pass ``{'backend': 'pynndescent',
+        'graph_backend': 'umap-learn', 'n_threads': 0}``. ``'n_threads': 0``
+        leaves the search's thread count unset, as it was (a batch's search
+        otherwise gets the batch's share of the cores); pynndescent's
+        neighbours then depend on ``NUMBA_NUM_THREADS``, so keep that as it was
+        too. With ``groupby`` given nothing is searched and it is not used. The
+        embedding, ``n_neighbors`` (15), the seed and the graph's name are
+        runGDR's, and naming them here is an error, as is a key ``neighbors``
+        does not have. Recorded with the run's parameters when given
+        (``uns['gdr']['params']``; on a store with ``batch_key``, the
+        embedding's ``_params`` metadata). New in 1.2.9.
 
     Returns
     -------
@@ -271,6 +290,8 @@ def runGDR(
     # Resolve the polymorphic first argument (AnnData / cytome / path); `adata=` is a
     # deprecated alias for `data`. Body below keeps using the name `adata`.
     adata = _resolve_data_arg(data, 'runGDR', adata=adata)
+    # checked before any work; added to the keywords of every search of the de novo clustering
+    nkw = _check_neighbors_kwargs(neighbors_kwargs, 'runGDR')
 
     # Warn if calculate_score_multiBatch is explicitly set to False
     if not calculate_score_multiBatch:
@@ -336,6 +357,7 @@ def runGDR(
             max_batch_cache_bytes=max_batch_cache_bytes,
             stage1_workers=stage1_workers,
             stage3_workers=stage3_workers,
+            neighbors_kwargs=nkw,
         )
 
     ### Check the scoring method, improve this part of codes later
@@ -461,6 +483,7 @@ def runGDR(
                     n_neighbors=15,
                     random_state=random_seed,
                     key_added='neighbors_TMP_GDR',
+                    **nkw,
                 )
                 # Self-contained: leiden reads the graph from obsp via adjacency_key.
                 _piaso_leiden(
@@ -575,6 +598,7 @@ def runGDR(
                 random_seed=random_seed,
                 expressed_pct=expressed_pct,
                 allow_non_integer=allow_non_integer,
+                neighbors_kwargs=nkw,
             )
 
             batch_n_groups_indices = np.cumsum([0] + batch_n_groups)
@@ -676,6 +700,8 @@ def runGDR(
                 'use_highly_variable': use_highly_variable,
                 'max_workers': max_workers,
                 'piaso_version': _piaso_version(),
+                # the search of the de novo clustering, when chosen (1.2.9)
+                **({'neighbors_kwargs': dict(nkw)} if nkw else {}),
             }
         }
 
@@ -1642,7 +1668,7 @@ def _release_shared(shared):
 def _runCOSGParallel_single_batch(
     batch_key, shared_data, batch_i, groupby, n_svd_dims, n_svd_iter, n_highly_variable_genes, verbosity,
     resolution, mu, n_gene, use_highly_variable, layer, random_seed, expressed_pct=0.1,
-    allow_non_integer=False, n_threads=0, shared_svd=None, infog_in_worker=False):
+    allow_non_integer=False, n_threads=0, shared_svd=None, infog_in_worker=False, neighbors_kwargs=None):
     """Markers of one batch, from the matrices the parent shared.
 
     ``shared_data`` holds the matrix COSG reads: the layer itself (the INFOG
@@ -1696,7 +1722,10 @@ def _runCOSGParallel_single_batch(
             random_state=random_seed,
             allow_non_integer=allow_non_integer,
         )
-        _piaso_neighbors(adata_svd, use_rep='X_svd', n_neighbors=15, random_state=random_seed)
+        # this worker's share of the cores, as its Leiden below: the batches run at once. runGDR's
+        # neighbors_kwargs after it, so that a key given there wins
+        _piaso_neighbors(adata_svd, use_rep='X_svd', n_neighbors=15, random_state=random_seed,
+                         **{"n_threads": n_threads, **(neighbors_kwargs or {})})
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=FutureWarning)
             # This worker's share of the cores: every batch clusters at the
@@ -1767,6 +1796,7 @@ def runCOSGParallel(
     random_seed: int = 1927,
     expressed_pct: float = 0.1,
     allow_non_integer: bool = False,
+    neighbors_kwargs: Optional[dict] = None,
 ):
     """
     Run COSG on batches in parallel using shared memory and multiprocessing.
@@ -1805,6 +1835,9 @@ def runCOSGParallel(
         Maximum number of parallel workers to use. If None, defaults to the number of available CPU cores.
     random_seed : int, optional
         Random seed for reproducibility. Default is 1927.
+    neighbors_kwargs : dict, optional
+        Keywords for each batch's neighbour search when ``groupby`` is None,
+        as in :func:`piaso.tl.runGDR`. New in 1.2.9.
 
     Returns
     -------
@@ -1839,6 +1872,7 @@ def runCOSGParallel(
             "runCOSGParallel() is the AnnData shared-memory path; for a cytome, call "
             "piaso.tl.runGDR(ds, ...), which streams per batch without "
             "loading the matrix.")
+    nkw = _check_neighbors_kwargs(neighbors_kwargs, 'runCOSGParallel')
     # Generate batch list
     batch_list = np.unique(adata.obs[batch_key])
 
@@ -1908,7 +1942,7 @@ def runCOSGParallel(
                         mu, n_gene, use_highly_variable, layer, random_seed,
                         expressed_pct, allow_non_integer,
                         max(1, (os.cpu_count() or 1) // max(1, min(int(max_workers or 1), len(batch_list)))),
-                        shared_svd, infog_in_worker,
+                        shared_svd, infog_in_worker, neighbors_kwargs=nkw,
                     )
                 )
             # Collect results into a list first
@@ -2051,7 +2085,8 @@ def _drop_temporaries(ds, modality, embedding=None, neighbors_key=None):
                 ds.graphs[g]._drop()
             except Exception:
                 pass
-        for k in (nn_key, nn_key.replace('n_neighbors', 'use_rep')):
+        # the graph's records: its size, its embedding and (since 1.2.9) its modality
+        for k in (nn_key, nn_key.replace('n_neighbors', 'use_rep'), f"{conn_key}_modality"):
             try:
                 if k in ds.metadata:
                     del ds.metadata[k]
@@ -2086,6 +2121,7 @@ def _runGDRParallel_cytome(
     n_highly_variable_genes: int = 5000,
     resolution: float = 1.0,
     use_highly_variable: bool = True,
+    neighbors_kwargs: Optional[dict] = None,
 ):
     """Cytome streaming path for runGDRParallel.
 
@@ -2189,6 +2225,7 @@ def _runGDRParallel_cytome(
             stage1_workers=stage1_workers,
             stage3_workers=stage3_workers,
             _opened_here=_opened_here,
+            neighbors_kwargs=neighbors_kwargs,
         )
 
     # Step 1: cluster labels — single-batch path.
@@ -2227,6 +2264,7 @@ def _runGDRParallel_cytome(
             ds, use_rep=f'X_svd_TMP_GDR',
             n_neighbors=15, random_state=random_seed,
             key_added='neighbors_TMP_GDR',
+            **(neighbors_kwargs or {}),
         )
         # neighbors() on a cytome writes the graph to disk and returns None, so
         # knn_tmp is None — leiden must be told which stored graph to read via
@@ -2402,6 +2440,7 @@ def _runGDR_multibatch_cytome(
     stage3_workers: int = None,
     _opened_here: bool = False,
     use_highly_variable: bool = True,
+    neighbors_kwargs: Optional[dict] = None,
 ):
     """Multi-batch cytome streaming GDR — mirrors AnnData multi-batch path.
 
@@ -2587,6 +2626,11 @@ def _runGDR_multibatch_cytome(
                 )
                 knn_batch = _piaso_mod.tl.neighbors(
                     svd_emb, n_neighbors=15, random_state=random_seed,
+                    # this batch's share of the budget, as its Leiden below, so that
+                    # several all-core searches never run at once; runGDR's
+                    # neighbors_kwargs after it, so that a key given there wins
+                    **{"n_threads": max(1, int(max_workers or 1) // _n_workers),
+                       **(neighbors_kwargs or {})},
                 )
                 labels_batch = _piaso_mod.tl.leiden(
                     _ds, knn_result=knn_batch,
@@ -2608,7 +2652,13 @@ def _runGDR_multibatch_cytome(
                 print(f"    {_n_workers} batches at a time "
                       f"(numba threading layer '{_layer}')", flush=True)
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=_n_workers) as pool:
+            from ._blas import one_blas_thread
+            # The BLAS limit of each batch's SVD is set here, in the calling
+            # thread, before the batches start: the OpenBLAS of PyPI's numpy
+            # and scipy (0.3.31, 0.3.34) ignores a limit set inside a worker
+            # thread, and the SVD's last bits then followed the machine's cores.
+            # The workers' own one_blas_thread() calls only count users.
+            with one_blas_thread(), ThreadPoolExecutor(max_workers=_n_workers) as pool:
                 # Collected in batch order, not completion order, so labels do
                 # not depend on scheduling.
                 stage1 = list(pool.map(_stage1_one, batches))
@@ -2860,6 +2910,8 @@ def _runGDR_multibatch_cytome(
             "max_workers": max_workers,
             "per_batch_infog": True,
             "piaso_version": _piaso_version(),
+            # the search of the de novo clustering, when chosen (1.2.9)
+            **({"neighbors_kwargs": dict(neighbors_kwargs)} if neighbors_kwargs else {}),
         }
         ds.flush()
         if verbosity > 0:

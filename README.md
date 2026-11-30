@@ -36,8 +36,12 @@ on every platform):
 pip install git+https://github.com/genecell/PIASO.git
 ```
 
-The bioconda package (`conda install -c bioconda piaso`) is version 1.0.3, from before
-the Rust extension; install from PyPI for the current release.
+Install from Bioconda (built for Linux on x86_64 and ARM and for macOS on Intel and
+Apple silicon; a new release arrives a few days after PyPI, and
+`conda search -c conda-forge -c bioconda piaso` shows the version it has):
+```bash
+conda install -c conda-forge -c bioconda piaso
+```
 
 ### Documentation
 

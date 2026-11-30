@@ -153,7 +153,13 @@ def test_query_scores_match_the_per_set_loop(ds):
     loop = np.column_stack([
         np.ravel(X[:, gi].multiply(w).sum(axis=1)) for gi, w in zip(idxs, ws)
     ])
-    np.testing.assert_allclose((X @ W).toarray(), loop, rtol=0, atol=0)
+    # Each entry is a sum of seven positive products on both sides, but not by the same machine operations,
+    # so the two agree to the rounding of that sum and not on every platform to the last bit: on the x86_64
+    # workstation no entry differs, on an Apple Silicon Mac 111 of the 360 did, by 4.4e-16 at most
+    # (2026-11-16). However the seven are added, a sum lies within 3.5 eps of its exact value (relative), so
+    # two of them differ by 7 eps at most; a wrong gene or weight changes an entry by many orders of
+    # magnitude more.
+    np.testing.assert_allclose((X @ W).toarray(), loop, rtol=8 * np.finfo(np.float64).eps, atol=0)
 
 
 def test_weight_matrix_sums_repeated_genes(ds):

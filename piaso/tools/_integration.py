@@ -137,6 +137,7 @@ def _build_marker_filtered_graph_dual(
     bbknn_metric: str = 'euclidean',
     verbosity: int = 0, # Control internal verbosity of this helper
     cosg_store: typing.Union[dict, None] = None, # a store's own expression for COSG
+    neighbors_kwargs: typing.Union[dict, None] = None, # the search's own settings (stitchSpace's, checked)
     ) -> typing.Tuple[ # Return graph, compatibility dict, local markers, global markers
         typing.Union[sp.csr_matrix, None], 
         typing.Union[dict, None],
@@ -265,6 +266,7 @@ def _build_marker_filtered_graph_dual(
                     n_neighbors=leiden_n_neighbors,
                     random_state=random_state,
                     key_added='cluster_graph',
+                    **(neighbors_kwargs or {}),
                 )
 
                 # Run Leiden clustering
@@ -589,6 +591,7 @@ def stitchSpace(
     copy: bool = False,
     verbosity: int = 0, # Control overall verbosity (0=minimal, 1+=more info)
     modality: str = 'RNA',
+    neighbors_kwargs: typing.Union[dict, None] = None,
 ) -> typing.Union[AnnData, None]:
     """
     Performs a batch correction using a BBKNN graph that has been pruned based on marker gene overlap between batch-specific 
@@ -665,6 +668,17 @@ def stitchSpace(
         reads (``filter_cosg_layer`` names a layer of it; ``None`` reads what ``cosg`` reads
         by default, ``layer='auto'``). The batch-cluster labels are written to the store's
         cells table and the corrected embedding as ``{modality}_{key_added without 'X_'}``.
+    neighbors_kwargs
+        Keywords for each batch's neighbour search for its clusters (:func:`piaso.tl.neighbors`),
+        added after the ones stitchSpace sets, so that a key given here wins. Since 1.2.9 the
+        search's default is the deterministic search; to cluster with the search of 1.2.8 and
+        earlier, and so make their integration again, pass ``{'backend': 'pynndescent',
+        'graph_backend': 'umap-learn', 'n_threads': 0}`` (keep ``NUMBA_NUM_THREADS`` as it was:
+        pynndescent's neighbours depend on it). The graph between the batches is BBKNN's
+        (``filter_bbknn_computation``). The embedding, ``n_neighbors``
+        (``filter_leiden_n_neighbors``), the seed and the graph's name are stitchSpace's, and
+        naming them here is an error, as is a key ``neighbors`` does not have. Recorded in
+        ``uns[f'{key_added}_params']['filter_params']`` when given. New in 1.2.9.
 
     A failure of BBKNN, of a batch's clustering or of COSG raises: it used to print a
     message and leave the graph without that batch's links, or return ``None``, which is
@@ -721,6 +735,9 @@ def stitchSpace(
     # one-column matrix and failed into empty marker sets (every edge between
     # batches pruned: no integration), and the write-back assigned into an
     # accessor that does not support it.
+    from ._neighbors import _check_neighbors_kwargs
+    # checked before any work; added to the keywords of each batch's search for its clusters
+    _nkw = _check_neighbors_kwargs(neighbors_kwargs, 'stitchSpace')
     from ._normalization import _is_cytome_dataset, _open_cytome
     _is_cytome = _is_cytome_dataset(adata) or isinstance(adata, str)
     _cytome_ds = None
@@ -807,6 +824,7 @@ def stitchSpace(
         bbknn_metric=filter_bbknn_metric,
         verbosity=verbosity, # Pass main verbosity level down
         cosg_store=_cosg_store,
+        neighbors_kwargs=_nkw,
     )
         
     # Store intermediate results
@@ -960,6 +978,8 @@ def stitchSpace(
              'leiden_resolution': filter_leiden_resolution,
              'leiden_n_neighbors': filter_leiden_n_neighbors,
              'random_state': random_state, # Store seed
+             # the search of each batch's clusters, when chosen (1.2.9)
+             **({'neighbors_kwargs': dict(_nkw)} if _nkw else {}),
              'n_markers': filter_n_markers,
              'marker_overlap_threshold': filter_marker_overlap_threshold,
              # Store explicit COSG parameters

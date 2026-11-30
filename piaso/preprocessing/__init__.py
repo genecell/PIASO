@@ -35,11 +35,18 @@ except ImportError:
     pass
 
 try:
-    from ._quantifyPeakActivity import quantifyPeakActivity
+    from ._quantifyPeakActivity import quantifyPeakActivity, quantifyTileActivity
 except ImportError:      # pragma: no cover - not in the public distribution
     from .._internal_shim import forward_many as _forward_many
     globals().update(_forward_many(
-        "piaso.preprocessing._quantifyPeakActivity", ['quantifyPeakActivity'], "pp"))
+        "piaso.preprocessing._quantifyPeakActivity", ['quantifyPeakActivity', 'quantifyTileActivity'], "pp"))
+
+try:
+    from ._annotatePeaks import annotatePeaks
+except ImportError:      # pragma: no cover - not in the public distribution
+    from .._internal_shim import forward_many as _forward_many
+    globals().update(_forward_many(
+        "piaso.preprocessing._annotatePeaks", ['annotatePeaks'], "pp"))
 
 try:
     from ._sweep import load_peaks, sweep_intersect

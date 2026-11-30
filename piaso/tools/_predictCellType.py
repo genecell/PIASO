@@ -77,6 +77,7 @@ def predictCellTypeByGDR(
     verbosity: int=0,
     modality: Optional[str] = "RNA",
     cytome_layer: str = "counts",
+    neighbors_kwargs: Optional[dict] = None,
 ):
     """
     Predicts cell types in a query dataset (`adata`) using the GDR dimensionality reduction method based on a reference dataset (`adata_ref`).
@@ -140,6 +141,15 @@ def predictCellTypeByGDR(
     cytome_layer : str, default 'counts'
         Cytome only: the layer read from the query into ``.X``; ``layer``
         is then taken from it (a ``'log1p'`` layer is computed from these counts).
+    neighbors_kwargs : dict, optional
+        Keywords for the neighbour search of the integration map returned with
+        ``return_integration=True`` (:func:`piaso.tl.neighbors`), added after the ones this
+        function sets, so that a key given here wins. Since 1.2.9 the search's default is the
+        deterministic search; for the search of 1.2.8 and earlier, and so their map, pass
+        ``{'backend': 'pynndescent', 'graph_backend': 'umap-learn', 'n_threads': 0}`` (keep
+        ``NUMBA_NUM_THREADS`` as it was). The predictions use no search. The embedding,
+        ``n_neighbors`` and the seed are this function's, and naming them here is an error, as
+        is a key ``neighbors`` does not have. New in 1.2.9.
 
     Returns
     -------
@@ -178,6 +188,9 @@ def predictCellTypeByGDR(
     >>> # Access the predicted cell types in the query dataset
     >>> print(adata.obs['CellTypes_gdr'])
     """
+    # checked before any work; added to the keywords of the integration map's search
+    from ._neighbors import _check_neighbors_kwargs
+    _nkw = _check_neighbors_kwargs(neighbors_kwargs, 'predictCellTypeByGDR')
     # --- Cytome dispatch ---
     # A path is opened here and closed on the way out; an open Dataset belongs
     # to the caller and stays open.
@@ -193,7 +206,8 @@ def predictCellTypeByGDR(
                 n_highly_variable_genes=n_highly_variable_genes,
                 n_svd_dims=n_svd_dims, resolution=resolution,
                 scoring_method=scoring_method, key_added=key_added,
-                verbosity=verbosity, modality=modality, cytome_layer=cytome_layer)
+                verbosity=verbosity, modality=modality, cytome_layer=cytome_layer,
+                neighbors_kwargs=neighbors_kwargs)
     _cytome_ds = None
     if _is_cytome(adata):
         _cytome_ds = adata
@@ -277,7 +291,7 @@ def predictCellTypeByGDR(
     if return_integration:
         from ._neighbors import neighbors as _piaso_neighbors
         from ._umap import umap as _piaso_umap
-        _piaso_neighbors(adata_combine, use_rep='X_gdr_harmony', n_neighbors=15, random_state=10)
+        _piaso_neighbors(adata_combine, use_rep='X_gdr_harmony', n_neighbors=15, random_state=10, **_nkw)
         _piaso_umap(adata_combine)
 
     from sklearn import svm
@@ -775,6 +789,10 @@ def kamon(
     cytome_layer: Optional[str] = None,
     smooth_by: Literal["labels", "scores"] = "labels",
     n_ctrl_set: int = 100,
+    ctrl_groupby=None,
+    ctrl_group_cap: int = 300,
+    ctrl_group_min: int = 20,
+    ctrl_group_seed: int = 0,
 ):
     """
     KAMON: name cells from marker genes, and optionally smooth the names over each cell's neighbors.
@@ -867,6 +885,23 @@ def kamon(
     exclude_set_genes : bool, default=True
         With ``score_method='piaso'``, draw each marker's controls from its
         nearest genes outside its own cell type's set (see ``piaso.tl.score``).
+    ctrl_groupby : str or array-like, optional
+        With ``score_method='piaso'``, for a dataset in which one cell type is
+        most of the cells: a grouping of the cells (an array with one value per
+        cell, or the name of a column of ``adata.obs`` or of a cytome's cells
+        table, for example a coarse clustering). The control genes of every
+        marker set are then matched on a subsample that takes the same number
+        of cells from each group, so that the dominant cell type's markers are
+        not compared with genes that are themselves high in it. Passed to
+        ``piaso.tl.score``, which describes it; the scored layer, the
+        smoothing and every other step are unchanged. Default None (off).
+    ctrl_group_cap : int, default=300
+        With ``ctrl_groupby``: the most cells taken from a group (see
+        ``piaso.tl.score``).
+    ctrl_group_min : int, default=20
+        With ``ctrl_groupby``: the fewest cells a group needs to give any.
+    ctrl_group_seed : int, default=0
+        With ``ctrl_groupby``: the seed of the subsample.
     verbosity : int, default=1
         Level of verbosity (0=quiet, 1=basic info, 2=detailed)
     n_jobs : int, default=-1
@@ -912,6 +947,10 @@ def kamon(
         raise ValueError(
             f"use_score=False predicts from p-values, which only score_method='piaso' computes "
             f"(score_method={score_method!r}). Pass use_score=True, or score_method='piaso'.")
+    if ctrl_groupby is not None and score_method != "piaso":
+        raise ValueError(
+            f"ctrl_groupby changes how score_method='piaso' matches its control genes; "
+            f"score_method={score_method!r} has no such step. Pass score_method='piaso', or drop ctrl_groupby.")
     if modality is None:
         modality = "RNA"
 
@@ -977,6 +1016,8 @@ def kamon(
             n_ctrl_set=n_ctrl_set, exclude_set_genes=exclude_set_genes,
             max_workers=max_workers if max_workers is not None else 1,
             verbosity=verbosity, modality=modality,
+            ctrl_groupby=ctrl_groupby, ctrl_group_cap=ctrl_group_cap,
+            ctrl_group_min=ctrl_group_min, ctrl_group_seed=ctrl_group_seed,
         )
         marker_gene_nlog10pvals = -np.log10(_pvals) if _pvals is not None else None
     else:

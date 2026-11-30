@@ -1,11 +1,14 @@
 """The Rust SVD pass engine against the Python path it replaces.
 
 Both products are checked on a stored cytome with TF-IDF and a column mask:
-``X @ B`` must be bit-identical to the Python chunk loop (each row's sum is
-sequential in both), ``X^T @ Y`` must agree to rounding and must not change
-with the thread count, and a cell mask must select the same rows. Then the
-whole SVD, both ways, must span the same subspace.
+``X @ B`` must agree with the Python chunk loop to float32 rounding (each
+row's sum is sequential in both; on x86_64 most entries are bit-identical),
+``X^T @ Y`` must agree to rounding and must not change with the thread
+count, and a cell mask must select the same rows. Then the whole SVD, both
+ways, must span the same subspace.
 """
+import platform
+
 import numpy as np
 import scipy.sparse as sp
 import anndata as ad
@@ -22,6 +25,13 @@ except Exception:  # pragma: no cover
     HAVE = False
 
 pytestmark = pytest.mark.skipif(not HAVE, reason="Rust extension without svd_pass")
+
+# How many entries of the Rust product equal the Python path's to the last bit is a fact about one processor
+# family, not about the engine. On x86_64 only float32 log1p differs, on a fraction of inputs. On an Apple
+# Silicon Mac most entries differed in their last bits, 1,082 of 8,400 identical on 2026-11-16, all of them
+# within the tolerance that is checked on every platform (the Mac's report names fused multiply-add and
+# another BLAS as the likely reasons). So the share of identical entries is asked for on x86_64 alone.
+X86_64 = platform.machine().lower() in ("x86_64", "amd64")
 
 
 @pytest.fixture(scope="module")
@@ -80,7 +90,8 @@ def test_xb_is_bit_identical_to_the_python_path(store):
     # rounding of the transformed values, and most entries are bit-identical.
     np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4 * np.abs(b).max())
     n_bits_equal = int(np.sum(a == b))
-    assert n_bits_equal >= 0.5 * a.size, f"only {n_bits_equal}/{a.size} entries bit-identical"
+    if X86_64:                                      # see X86_64 above
+        assert n_bits_equal >= 0.5 * a.size, f"only {n_bits_equal}/{a.size} entries bit-identical"
 
 
 def test_xty_agrees_and_is_thread_invariant(store):
@@ -250,7 +261,8 @@ def test_runSVD_keeps_the_datasets_lock_and_survives_large_writes(store):
     hands the engine the chunks instead. Here another process has had the
     store open and left; runSVD runs, and afterwards the store is still
     locked by this process and large writes through the same handle work."""
-    import fcntl, struct, subprocess, sys, textwrap, piaso
+    import os, subprocess, sys, textwrap, piaso
+    from conftest import lock_holder
     path, X, depth, idf, mask = store
     ds = cytome.open(path)
     ds.features("ATAC")["selected"] = mask
@@ -259,23 +271,14 @@ def test_runSVD_keeps_the_datasets_lock_and_survives_large_writes(store):
         import sqlite3, time
         c = sqlite3.connect({str(path)!r}); c.execute("BEGIN"); c.execute("SELECT count(*) FROM matrix_meta").fetchone()
         print("held", flush=True); time.sleep(60)""")], stdout=subprocess.PIPE, text=True)
-    probe = textwrap.dedent(r'''
-        import fcntl, os, struct, sys
-        fd = os.open(sys.argv[1], os.O_RDWR)
-        r = fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack("hhqqi", fcntl.F_WRLCK, 0, 0x40000002, 510, 0))
-        os.close(fd)
-        print("free" if struct.unpack("hhqqi", r)[0] == fcntl.F_UNLCK else f"held {struct.unpack('hhqqi', r)[4]}")
-    ''')
     try:
         assert holder.stdout.readline().strip() == "held"
         holder.kill(); holder.wait()          # only this process holds the store now
         ds.metadata["after_reader"] = list(range(10_000)); ds.flush()
         piaso.tl.runSVD(ds, modality="ATAC", measurement="counts", streaming=True, auto_tfidf=True,
                         n_components=4, n_iter=4, random_state=10, key_added="X_src", verbosity=0)
-        lock = subprocess.run([sys.executable, "-c", probe, str(path)], capture_output=True,
-                              text=True, check=True).stdout.strip()
-        import os
-        assert lock == f"held {os.getpid()}", lock
+        # asked by a new process, with the layout of struct flock of this system (conftest.lock_holder)
+        assert lock_holder(path) == os.getpid()
         for i in range(3):                                            # > the WAL index's first page
             ds.metadata[f"big{i}"] = list(range(1_500_000)); ds.flush()
         from piaso.tools._embedding_names import storage_name

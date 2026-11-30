@@ -1,6 +1,6 @@
 [package]
 name = "piaso-rust"
-version = "1.2.8"
+version = "1.2.9"
 edition = "2021"
 license = "BSD-3-Clause"
 description = "Rust acceleration for PIASO: gene-set scoring + scATAC peak calling + quantification + fragment import"
@@ -50,3 +50,8 @@ pythonize = "0.29"
 noodles-bgzf = "0.46"
 noodles-tabix = "0.67.0"
 noodles-csi = "0.61.0"
+
+# build.rs asks PyO3 for the macOS link flags of the extension. pyo3 pins this crate to its own
+# version, so the requirement below can only resolve to the copy pyo3 already builds with.
+[build-dependencies]
+pyo3-build-config = "0.29"
